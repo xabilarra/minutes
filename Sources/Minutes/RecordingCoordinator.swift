@@ -1,7 +1,6 @@
 import AppKit
 import MinutesCapture
 import MinutesCore
-import ServiceManagement
 import os
 
 /// Watches for meetings, owns the active recording and hands finished meetings to transcription.
@@ -39,7 +38,7 @@ final class RecordingCoordinator: ObservableObject {
     @Published private(set) var lastProblem: String?
     @Published private(set) var hasGroqKey = false
     @Published private(set) var permissions = Permissions()
-    @Published private(set) var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @Published private(set) var launchAtLogin = LoginAgent.isEnabled
     @Published private(set) var lastMeeting: LastMeeting?
 
     var isRecording: Bool { session != nil }
@@ -439,15 +438,22 @@ final class RecordingCoordinator: ObservableObject {
 
     func setLaunchAtLogin(_ enabled: Bool) {
         do {
-            if enabled {
-                try SMAppService.mainApp.register()
-            } else {
-                try SMAppService.mainApp.unregister()
-            }
+            try LoginAgent.setEnabled(enabled)
         } catch {
             lastProblem = String(localized: "Abrir al iniciar sesión: \(error.localizedDescription)")
         }
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        launchAtLogin = LoginAgent.isEnabled
+    }
+
+    /// Moves a login item registered by an earlier build to the agent that also reopens Minutes.
+    func replaceLegacyLoginItem() {
+        do {
+            try LoginAgent.replaceLegacyLoginItem()
+        } catch {
+            logger.error("Could not replace the legacy login item: \(error.localizedDescription, privacy: .public)")
+            lastProblem = String(localized: "Abrir al iniciar sesión: \(error.localizedDescription)")
+        }
+        launchAtLogin = LoginAgent.isEnabled
     }
 
     /// Quits (finishing any recording first) and opens Minutes again once this process has exited:
@@ -456,8 +462,13 @@ final class RecordingCoordinator: ObservableObject {
         let reopen = Process()
         reopen.executableURL = URL(filePath: "/bin/sh")
         reopen.arguments = [
-            "-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"", "relaunch",
+            // Through the login agent when it is on, so launchd keeps watching the new process.
+            "-c", """
+            while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
+            { [ "$3" = 1 ] && /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$4"; } || /usr/bin/open "$2"
+            """, "relaunch",
             String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path,
+            LoginAgent.isEnabled ? "1" : "0", LoginAgent.label,
         ]
         do {
             try reopen.run()

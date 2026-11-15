@@ -115,6 +115,8 @@ Los vídeos van a la Papelera pasado el tiempo que elijas (7, 30, 90 días o nun
 
 Firma con tu certificado **Apple Development** si lo tienes (es gratis: Xcode → Ajustes → Cuentas → Gestionar certificados). macOS asocia los permisos de privacidad a la firma, así que con certificado los recuerda entre compilaciones. Sin él, la app se firma *ad hoc* y macOS vuelve a pedir los permisos tras cada compilación.
 
+Activa **Abrir al iniciar sesión** en el menú: Minutes arranca al entrar en el Mac y, si se cierra por un fallo, macOS lo vuelve a abrir solo. Si lo cierras tú con Salir, se queda cerrado.
+
 Minutes vive en la barra de menús (icono de onda). En Macs con muchos iconos puede quedar oculto tras el notch; al abrir Minutes otra vez siempre vuelve su ventana. Usa cascos cuando puedas para que la pista "Yo" salga más limpia.
 
 ## 🔒 Privacidad y uso responsable

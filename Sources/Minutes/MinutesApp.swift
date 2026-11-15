@@ -1,5 +1,4 @@
 import AppKit
-import ServiceManagement
 import SwiftUI
 
 @main
@@ -34,6 +33,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            event.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem {
             launchedAsLoginItem = true
         }
+        // Turning the agent on starts it while this copy already runs: the agent's copy steps aside.
+        // Exiting successfully keeps launchd from reopening it.
+        if LoginAgent.launchedThisProcess(), Self.anotherInstanceIsRunning {
+            exit(0)
+        }
+    }
+
+    private static var anotherInstanceIsRunning: Bool {
+        let me = ProcessInfo.processInfo.processIdentifier
+        return NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .contains { $0.processIdentifier != me && !$0.isTerminated }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -46,6 +56,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         let smokeTest = SmokeTest(arguments: CommandLine.arguments)
+        if smokeTest == nil {
+            coordinator.replaceLegacyLoginItem()
+        }
         coordinator.start(autoDetect: smokeTest == nil)
         smokeTest?.run(with: coordinator)
         if smokeTest == nil, !isLoginLaunch {
@@ -100,11 +113,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return NSScreen.screens.first { NSMouseInRect(pointer, $0.frame, false) } ?? NSScreen.main
     }
 
-    /// Login launches stay silent in the menu bar. Login items registered through SMAppService
-    /// do not always carry the login Apple event, so a launch right after boot counts too.
+    /// Launches at login, and reopens after a crash, stay silent in the menu bar.
     private var isLoginLaunch: Bool {
-        launchedAsLoginItem
-            || (SMAppService.mainApp.status == .enabled && ProcessInfo.processInfo.systemUptime < 180)
+        launchedAsLoginItem || LoginAgent.launchedThisProcess()
     }
 }
 

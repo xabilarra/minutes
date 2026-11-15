@@ -115,6 +115,8 @@ Folder, file and speaker names are Spanish: *Reuniones* = meetings, *transcripci
 
 It signs with your **Apple Development** certificate when you have one (free: Xcode → Settings → Accounts → Manage Certificates). macOS ties privacy permissions to the signature, so with a certificate it remembers them across rebuilds. Without one, the app is signed ad hoc and macOS asks again after every rebuild.
 
+Turn on **Launch at Login** in the menu: Minutes starts when you log in and, if it crashes, macOS opens it again. Quitting it yourself keeps it closed.
+
 Minutes lives in the menu bar (waveform icon). On Macs with many menu bar icons it can hide behind the notch; opening Minutes again always brings its window back. Use headphones when you can for the cleanest "Yo" track.
 
 ## 🔒 Privacy and responsible use

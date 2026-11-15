@@ -14,9 +14,10 @@ swift build -c release --package-path "$ROOT" --product Minutes
 BIN_DIR="$(swift build -c release --package-path "$ROOT" --show-bin-path)"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Library/LaunchAgents"
 cp "$BIN_DIR/Minutes" "$APP/Contents/MacOS/Minutes"
 cp "$ROOT/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$ROOT/Resources/io.github.xabilarra.Minutes.agent.plist" "$APP/Contents/Library/LaunchAgents/"   # opens at login, reopens after a crash
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"   # regenerate with: swift scripts/make-icon.swift
 cp -R "$ROOT/Resources/es.lproj" "$ROOT/Resources/en.lproj" "$APP/Contents/Resources/"   # check with: scripts/check-localizations.sh
 cp "$ROOT/Resources/whisper-multilingual.tiktoken" "$ROOT/Resources/whisper-multilingual.LICENSE" "$APP/Contents/Resources/"   # decodes Groq tokens
