@@ -38,6 +38,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if LoginAgent.launchedThisProcess(), Self.anotherInstanceIsRunning {
             exit(0)
         }
+        // Opened from Finder with the agent on: let launchd run Minutes so it reopens it after a crash.
+        let arguments = CommandLine.arguments
+        if ShowcaseScene(arguments: arguments) == nil, SmokeTest(arguments: arguments) == nil,
+           LoginAgent.shouldHandOff() {
+            do {
+                try LoginAgent.handOff()
+                exit(0)
+            } catch {
+                _ = LoginAgent.consumeWindowRequest()   // keep running here; no hand-off happened
+            }
+        }
     }
 
     private static var anotherInstanceIsRunning: Bool {
@@ -61,7 +72,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         coordinator.start(autoDetect: smokeTest == nil)
         smokeTest?.run(with: coordinator)
-        if smokeTest == nil, !isLoginLaunch {
+        // Always consume the request, so a stale one does not open the window at a later login.
+        let handedOff = LoginAgent.consumeWindowRequest()
+        if smokeTest == nil, !isLoginLaunch || handedOff {
             showStatusWindow()
         }
     }

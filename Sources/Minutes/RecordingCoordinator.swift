@@ -465,14 +465,17 @@ final class RecordingCoordinator: ObservableObject {
             // Through the login agent when it is on, so launchd keeps watching the new process.
             "-c", """
             while kill -0 "$1" 2>/dev/null; do sleep 0.2; done
-            { [ "$3" = 1 ] && /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$4"; } || /usr/bin/open "$2"
+            { [ "$3" = 1 ] && /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/$4"; } || /usr/bin/open --env "$5=1" "$2"
             """, "relaunch",
             String(ProcessInfo.processInfo.processIdentifier), Bundle.main.bundleURL.path,
-            LoginAgent.isEnabled ? "1" : "0", LoginAgent.label,
+            LoginAgent.isEnabled ? "1" : "0", LoginAgent.label, LoginAgent.noHandOffVariable,
         ]
+        // The agent's copy starts silently; this relaunch comes from the window, so it shows it again.
+        LoginAgent.requestWindow()
         do {
             try reopen.run()
         } catch {
+            _ = LoginAgent.consumeWindowRequest()
             lastProblem = String(localized: "No se pudo reiniciar Minutes: \(error.localizedDescription)")
             return
         }
