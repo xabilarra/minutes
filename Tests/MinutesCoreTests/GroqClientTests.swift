@@ -29,6 +29,14 @@ private actor FakeTransport: HTTPTransport {
     }
 }
 
+/// Collects the client's events.
+private final class EventRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [GroqClient.Event] = []
+    var all: [GroqClient.Event] { lock.withLock { events } }
+    func record(_ event: GroqClient.Event) { lock.withLock { events.append(event) } }
+}
+
 /// Records requested waits instead of sleeping.
 private actor SleepRecorder {
     private(set) var delays: [Double] = []
@@ -163,7 +171,8 @@ private actor SleepRecorder {
 
     /// Groq's audio-seconds-per-hour limit names the wait only in the message ("try again in 1m12s").
     @Test func rateLimitWaitsTheTimeGroqNamesInTheMessage() async throws {
-        let message = #"{"error":{"message":"Rate limit reached for model `whisper-large-v3` on seconds of audio per hour (ASPH): Limit 7200, Used 6744, Requested 600. Please try again in 1m12.5s. Need more tokens?"}}"#
+        let message = #"{"error":{"message":"Rate limit reached for model `whisper-large-v3` on seconds of audio per hour (ASPH): "#
+            + #"Limit 7200, Used 6744, Requested 600. Please try again in 1m12.5s. Need more tokens?"}}"#
         let transport = FakeTransport([
             .response(status: 429, body: message, headers: ["Retry-After": "3"]),
             .response(status: 429, body: #"{"error":{"message":"Please try again in 8s."}}"#),
@@ -201,6 +210,68 @@ private actor SleepRecorder {
             try await client(transport, SleepRecorder(), maxAttempts: 2).transcribe(fileURL: file)
         }
         #expect(segments == expectedSegments)
+    }
+
+    private func modelField(_ request: URLRequest) -> String? {
+        let body = String(decoding: request.httpBody ?? Data(), as: UTF8.self)
+        return body.firstMatch(of: /name="model"\r\n\r\n([^\r]+)\r\n/).map { String($0.1) }
+    }
+
+    /// Groq limits each model's audio per hour apart, so a 429 on the main model moves to the fallback at once.
+    @Test func rateLimitOnTheMainModelSwitchesToTheFallbackWithoutWaiting() async throws {
+        let transport = FakeTransport([
+            .response(status: 429, body: "{}", headers: ["Retry-After": "600"]),
+            .response(status: 200, body: verboseJSON),
+        ])
+        let sleeps = SleepRecorder()
+        let events = EventRecorder()
+        let result = try await withAudioFile { file in
+            try await client(transport, sleeps).transcription(
+                fileURL: file, fallbackModel: GroqClient.fallbackModel, onEvent: { events.record($0) })
+        }
+        #expect(result.segments == expectedSegments)
+        #expect(result.model == "whisper-large-v3-turbo")
+        #expect(await sleeps.delays.isEmpty)
+        #expect(await transport.requests.map(modelField) == ["whisper-large-v3", "whisper-large-v3-turbo"])
+        #expect(events.all == [.switchedModel(from: "whisper-large-v3", to: "whisper-large-v3-turbo")])
+    }
+
+    /// With both models limited it waits for the one that frees up first and goes back to it.
+    @Test func rateLimitOnBothModelsWaitsForTheSoonerOne() async throws {
+        let transport = FakeTransport([
+            .response(status: 429, body: "{}", headers: ["Retry-After": "600"]),
+            .response(status: 429, body: "{}", headers: ["Retry-After": "120"]),
+            .response(status: 200, body: verboseJSON),
+        ])
+        let sleeps = SleepRecorder()
+        let events = EventRecorder()
+        let result = try await withAudioFile { file in
+            try await client(transport, sleeps).transcription(
+                fileURL: file, fallbackModel: GroqClient.fallbackModel, onEvent: { events.record($0) })
+        }
+        #expect(result.model == "whisper-large-v3-turbo")
+        #expect(await sleeps.delays == [120])
+        #expect(await transport.requests.map(modelField) == [
+            "whisper-large-v3", "whisper-large-v3-turbo", "whisper-large-v3-turbo",
+        ])
+        #expect(events.all == [
+            .switchedModel(from: "whisper-large-v3", to: "whisper-large-v3-turbo"),
+            .waitingForRateLimit(model: "whisper-large-v3-turbo", seconds: 120),
+        ])
+    }
+
+    @Test func withoutAFallbackARateLimitWaitsOnTheSameModel() async throws {
+        let transport = FakeTransport([
+            .response(status: 429, body: "{}", headers: ["Retry-After": "7"]),
+            .response(status: 200, body: verboseJSON),
+        ])
+        let events = EventRecorder()
+        let result = try await withAudioFile { file in
+            try await client(transport, SleepRecorder()).transcription(fileURL: file, onEvent: { events.record($0) })
+        }
+        #expect(result.model == "whisper-large-v3")
+        #expect(await transport.requests.map(modelField) == ["whisper-large-v3", "whisper-large-v3"])
+        #expect(events.all == [.waitingForRateLimit(model: "whisper-large-v3", seconds: 7)])
     }
 
     @Test func rateLimitGivesUpAfterTwentyWaits() async throws {

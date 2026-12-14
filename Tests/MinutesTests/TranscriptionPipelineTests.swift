@@ -57,6 +57,43 @@ import Testing
     }
 
     /// A retry after a failure (Groq's hourly limit) must not pay again for the audio already transcribed.
+    /// The pill shows how many chunks are done and, while Groq's hourly limit holds, until when it waits.
+    @Test func publishesChunkProgressAndTheRateLimitWait() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appending(path: "MinutesPipelineTests-\(UUID().uuidString)", directoryHint: .isDirectory)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appending(path: "2026-10-19 10.30 Test (Zoom)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try writeTone(to: folder.appending(path: MeetingFile.micRaw.rawValue), seconds: 3)
+        try writeTone(to: folder.appending(path: MeetingFile.systemRaw.rawValue), seconds: 3)
+        try MetadataStore.write(
+            MeetingMetadata(
+                appName: "Zoom", appBundleID: "us.zoom.xos", title: "Test", windowTitle: nil,
+                trigger: "auto", startedAt: Date(), hasVideo: false),
+            to: folder)
+
+        let statuses = StatusLog()
+        let (finished, continuation) = AsyncStream.makeStream(of: String?.self)
+        let pipeline = TranscriptionPipeline(
+            root: root,
+            apiKeyProvider: { "gsk_test" },
+            makeClient: { GroqClient(apiKey: $0, transport: RateLimitedFirstTransport(limitedRequests: 2), sleeper: { _ in }) },
+            onStatus: { statuses.record($0) },
+            onFinished: { _, failure in continuation.yield(failure) })
+        var results = finished.makeAsyncIterator()
+
+        let before = Date()
+        await pipeline.enqueue(folder)
+        #expect(await results.next() == .some(nil))
+
+        let progress = statuses.all.compactMap(\.progress)
+        #expect(progress.first == TranscriptionPipeline.Progress(done: 0, total: 2))
+        #expect(progress.last == TranscriptionPipeline.Progress(done: 2, total: 2))
+        let wait = try #require(progress.compactMap(\.waitingUntil).first)
+        #expect(wait >= before.addingTimeInterval(60) && wait <= Date().addingTimeInterval(60))
+        #expect(statuses.all.last?.progress == nil)
+    }
+
     @Test func aRetryReusesTheChunksAlreadyTranscribed() async throws {
         let root = FileManager.default.temporaryDirectory
             .appending(path: "MinutesPipelineTests-\(UUID().uuidString)", directoryHint: .isDirectory)
@@ -329,6 +366,30 @@ private struct FakeGroqTransport: HTTPTransport {
             url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         return (Data(json.utf8), response)
     }
+}
+
+/// Answers the first `limitedRequests` requests with a one-minute 429, then like `FakeGroqTransport`.
+private actor RateLimitedFirstTransport: HTTPTransport {
+    private var remaining: Int
+
+    init(limitedRequests: Int) {
+        remaining = limitedRequests
+    }
+
+    func send(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard remaining > 0 else { return try await FakeGroqTransport().send(request) }
+        remaining -= 1
+        let response = HTTPURLResponse(url: request.url!, statusCode: 429, httpVersion: nil, headerFields: ["Retry-After": "60"])!
+        return (Data("{}".utf8), response)
+    }
+}
+
+/// Every status the pipeline published, in order.
+private final class StatusLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var statuses: [TranscriptionPipeline.Status] = []
+    var all: [TranscriptionPipeline.Status] { lock.withLock { statuses } }
+    func record(_ status: TranscriptionPipeline.Status) { lock.withLock { statuses.append(status) } }
 }
 
 /// Answers every chunk with the same verbose_json segments.

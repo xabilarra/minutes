@@ -103,3 +103,5 @@
 "Graba la pantalla que estás mirando, empezando por la de la reunión: sigue grabando aunque cierres o vuelvas a abrir la reunión." = "Records the screen you are looking at, starting with the one showing the meeting: keeps recording if you close or reopen the meeting.";
 "Ventana activa" = "Active window";
 "Graba la ventana que estás mirando, empezando por la reunión: incluye lo que presentes desde otras ventanas." = "Records the window you are looking at, starting with the meeting: includes what you present from other windows.";
+"Transcribiendo %lld/%lld" = "Transcribing %lld/%lld";
+"límite de Groq, sigue a las %@" = "Groq limit, resumes at %@";

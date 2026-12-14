@@ -107,7 +107,7 @@ Los vídeos van a la Papelera pasado el tiempo que elijas (7, 30, 90 días o nun
 
 - macOS 15 o posterior
 - Xcode 16 o posterior (Swift 6) para compilar
-- Una [clave de API de Groq](https://console.groq.com/keys): `whisper-large-v3` cuesta unos 0,11 $ por hora de audio en el momento de escribir esto, y cada reunión tiene dos pistas, de las que solo se sube la voz. El plan gratuito limita el audio por hora (7200 s cuando se escribió esto), así que una reunión larga puede esperar a que se libere; el plan de pago lo quita
+- Una [clave de API de Groq](https://console.groq.com/keys): `whisper-large-v3` cuesta unos 0,11 $ por hora de audio en el momento de escribir esto, y cada reunión tiene dos pistas, de las que solo se sube la voz. El plan gratuito limita el audio por hora (7200 s cuando se escribió esto), así que cuando `whisper-large-v3` se agota Minutes pasa a `whisper-large-v3-turbo`, que tiene su propia cuota, y solo espera si se agotan las dos; la pastilla muestra los trozos hechos y hasta cuándo espera. El plan de pago quita el límite
 
 ## 🛠️ Instalación
 

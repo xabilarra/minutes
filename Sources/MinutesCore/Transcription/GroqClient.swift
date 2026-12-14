@@ -44,6 +44,23 @@ public enum GroqError: Error, Equatable, LocalizedError {
 public struct GroqClient: Sendable {
     public static let defaultEndpoint = URL(string: "https://api.groq.com/openai/v1/audio/transcriptions")!
     public static let defaultModel = "whisper-large-v3"
+    /// Groq counts each model's audio per hour apart: when the main model is rate limited, this one
+    /// usually still has room, with nearly the same quality.
+    public static let fallbackModel = "whisper-large-v3-turbo"
+
+    /// What a transcription went through, for logs and the progress shown to the user.
+    public enum Event: Equatable, Sendable {
+        /// A 429 moved the request to the other model without waiting.
+        case switchedModel(from: String, to: String)
+        /// Every model is rate limited: the request waits `seconds`, then goes to `model`.
+        case waitingForRateLimit(model: String, seconds: Double)
+    }
+
+    /// Segments and the model that produced them.
+    public struct Transcription: Equatable, Sendable {
+        public let segments: [RawSegment]
+        public let model: String
+    }
 
     static let maximumErrorMessageLength = 500
     static let defaultRetryAfter: Double = 5
@@ -84,8 +101,13 @@ public struct GroqClient: Sendable {
         self.sleeper = sleeper
     }
 
-    /// POST multipart/form-data: file (filename = last path component, content type audio/mp4 for .m4a), model, language (if non-nil), prompt (if non-nil), response_format=verbose_json, temperature=0, timestamp_granularities[]=segment. Authorization: Bearer <key>.
-    /// Retries: 429 → wait the longer of the Retry-After header and the "try again in 1m12s" of the message (default 5, max 900), up to 20 waits that do not count as attempts; 5xx and URLError → backoff 2, 4, 8 s; up to maxAttempts total attempts. Other 4xx → throw .http immediately (message from JSON {"error":{"message":...}} if present, else body text).
+    /// POST multipart/form-data: file (filename = last path component, content type audio/mp4 for .m4a),
+    /// model, language (if non-nil), prompt (if non-nil), response_format=verbose_json, temperature=0,
+    /// timestamp_granularities[]=segment. Authorization: Bearer <key>.
+    /// Retries: 429 → wait the longer of the Retry-After header and the "try again in 1m12s" of the message
+    /// (default 5, max 900), up to 20 waits that do not count as attempts; 5xx and URLError → backoff 2, 4, 8 s;
+    /// up to maxAttempts total attempts. Other 4xx → throw .http immediately (message from JSON
+    /// {"error":{"message":...}} if present, else body text).
     ///
     /// Empty or whitespace API key → throws `.missingAPIKey` before any request. When attempts run out,
     /// the last HTTP failure is thrown as `.http` and the last network failure as its `URLError`.
@@ -96,19 +118,34 @@ public struct GroqClient: Sendable {
         language: String? = "es",
         prompt: String? = nil
     ) async throws -> [RawSegment] {
+        try await transcription(fileURL: fileURL, model: model, language: language, prompt: prompt).segments
+    }
+
+    /// `transcribe` with a fallback model: a 429 on one model moves the request to the other one at
+    /// once; only when both are rate limited does it wait, for the one that frees up first (one wait
+    /// of the 20 allowed), and go on with it. Every switch and wait is reported through `onEvent`.
+    public func transcription(
+        fileURL: URL,
+        model: String = GroqClient.defaultModel,
+        fallbackModel: String? = nil,
+        language: String? = "es",
+        prompt: String? = nil,
+        onEvent: @Sendable (Event) async -> Void = { _ in }
+    ) async throws -> Transcription {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw GroqError.missingAPIKey }
 
-        let request = Self.makeRequest(
-            apiKey: key,
-            endpoint: endpoint,
-            fileData: try Data(contentsOf: fileURL),
-            fileName: fileURL.lastPathComponent,
-            model: model,
-            language: language,
-            prompt: prompt,
-            boundary: "minutes-\(UUID().uuidString)"
-        )
+        let fileData = try Data(contentsOf: fileURL)
+        let boundary = "minutes-\(UUID().uuidString)"
+        let models = [model] + [fallbackModel].compactMap(\.self).filter { $0 != model }
+        let requests = models.map {
+            Self.makeRequest(
+                apiKey: key, endpoint: endpoint, fileData: fileData, fileName: fileURL.lastPathComponent,
+                model: $0, language: language, prompt: prompt, boundary: boundary)
+        }
+        var current = 0
+        /// Retry-After of each model rate limited since the last wait.
+        var limited: [Int: Double] = [:]
         let attempts = max(1, maxAttempts)
         var attempt = 0
         var rateLimitWaits = 0
@@ -119,7 +156,7 @@ public struct GroqClient: Sendable {
 
             let reply: (Data, HTTPURLResponse)
             do {
-                reply = try await transport.send(request)
+                reply = try await transport.send(requests[current])
             } catch let error as URLError where error.code != .cancelled && !isLastAttempt {
                 try await sleeper(Self.backoffDelay(afterAttempt: attempt))
                 continue
@@ -128,11 +165,22 @@ public struct GroqClient: Sendable {
             let (data, response) = reply
             switch response.statusCode {
             case 200..<300:
-                return try Self.parseSegments(data, tokenizer: tokenizer)
+                return Transcription(segments: try Self.parseSegments(data, tokenizer: tokenizer), model: models[current])
             case 429 where rateLimitWaits < Self.maximumRateLimitWaits:
-                rateLimitWaits += 1
                 attempt -= 1
-                try await sleeper(Self.retryAfterDelay(response, body: data))
+                limited[current] = Self.retryAfterDelay(response, body: data)
+                if let free = models.indices.first(where: { limited[$0] == nil }) {
+                    await onEvent(.switchedModel(from: models[current], to: models[free]))
+                    current = free
+                    continue
+                }
+                rateLimitWaits += 1
+                // Ties keep the earlier model in the list (the main one).
+                let (sooner, delay) = limited.min { ($0.value, $0.key) < ($1.value, $1.key) }!
+                await onEvent(.waitingForRateLimit(model: models[sooner], seconds: delay))
+                try await sleeper(delay)
+                limited = [:]
+                current = sooner
             case 500...599 where !isLastAttempt:
                 try await sleeper(Self.backoffDelay(afterAttempt: attempt))
             default:
@@ -169,7 +217,8 @@ public struct GroqClient: Sendable {
         return request
     }
 
-    /// Parses verbose_json "segments" (start, end, text, avg_logprob, no_speech_prob, compression_ratio). A response with only "text" and no "segments" → one segment [0, 0] with that text if non-empty.
+    /// Parses verbose_json "segments" (start, end, text, avg_logprob, no_speech_prob, compression_ratio).
+    /// A response with only "text" and no "segments" → one segment [0, 0] with that text if non-empty.
     /// With a tokenizer, a segment's text is decoded from its "tokens" (Groq's text truncates accented words
     /// on merged segments); Groq's text stays when there are no tokens or they do not decode.
     ///

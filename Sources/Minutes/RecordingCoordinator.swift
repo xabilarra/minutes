@@ -247,12 +247,20 @@ final class RecordingCoordinator: ObservableObject {
             languageProvider: { AppSettings().transcriptionLanguage },
             vocabularyProvider: { AppSettings().transcriptionVocabulary },
             onStatus: { [weak self] status in
-                Task { @MainActor in self?.transcription = status }
+                Task { @MainActor in self?.transcriptionStatusChanged(status) }
             },
             onFinished: { [weak self] folder, failure in
                 Task { @MainActor in self?.transcriptionFinished(folder: folder, failure: failure) }
             }
         )
+    }
+
+    private func transcriptionStatusChanged(_ status: TranscriptionPipeline.Status) {
+        transcription = status
+        guard let last = lastMeeting, last.state == .transcribing,
+              status.active == last.folder.lastPathComponent
+        else { return }
+        indicator.updateTranscriptionProgress(folder: last.folder, summary: status.progress?.summary)
     }
 
     private func transcriptionFinished(folder: URL, failure: String?) {

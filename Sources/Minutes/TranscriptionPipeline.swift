@@ -13,6 +13,24 @@ actor TranscriptionPipeline {
         var queued = 0
         var active: String?
         var failed = 0
+        /// Progress of the active meeting once its chunks are planned; nil otherwise.
+        var progress: Progress?
+    }
+
+    /// Chunks of the active meeting already transcribed (cached ones included) out of all of them.
+    struct Progress: Equatable, Sendable {
+        var done: Int
+        var total: Int
+        /// Set while every Groq model is rate limited: when the next request goes out.
+        var waitingUntil: Date?
+
+        /// "Transcribiendo 3/11", plus "· límite de Groq, sigue a las 16:55" while waiting.
+        var summary: String {
+            let count = String(localized: "Transcribiendo \(done)/\(total)")
+            guard let waitingUntil else { return count }
+            let time = waitingUntil.formatted(date: .omitted, time: .shortened)
+            return count + " · " + String(localized: "límite de Groq, sigue a las \(time)")
+        }
     }
 
     enum PipelineError: LocalizedError {
@@ -55,6 +73,8 @@ actor TranscriptionPipeline {
     private var queue: [URL] = []
     private var isDraining = false
     private var status = Status()
+    /// Models that answered chunks of the active meeting in this run.
+    private var modelsUsed: Set<String> = []
     private let logger = Logger(subsystem: "io.github.xabilarra.Minutes", category: "transcription")
 
     /// - Parameters:
@@ -117,6 +137,7 @@ actor TranscriptionPipeline {
             publish()
             let failure = await process(folder)
             status.active = nil
+            status.progress = nil
             refreshFailedCount()
             onFinished(folder, failure)
         }
@@ -147,18 +168,25 @@ actor TranscriptionPipeline {
             try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
             let client = makeClient(apiKey)
             let cache = ChunkCache(folder: folder, language: storedLanguage)
-            let me = try await transcribeTrack(
-                Self.audioSource(.micRaw, .micAudio, in: folder), speaker: .me, language: language, client: client,
-                workDirectory: workDirectory, cache: cache)
-            let them = try await transcribeTrack(
-                Self.audioSource(.systemRaw, .systemAudio, in: folder), speaker: .them, language: language, client: client,
-                workDirectory: workDirectory, cache: cache)
-            let segments = vocabulary.correct(TranscriptAssembler.assemble(me: me, them: them))
+            let tracks = try [
+                TrackPlan(Self.audioSource(.micRaw, .micAudio, in: folder), speaker: .me),
+                TrackPlan(Self.audioSource(.systemRaw, .systemAudio, in: folder), speaker: .them),
+            ]
+            modelsUsed = []
+            status.progress = Progress(done: 0, total: tracks.map(\.chunks.count).reduce(0, +))
+            publish()
+            var transcribed: [Speaker: [TranscriptSegment]] = [:]
+            for track in tracks {
+                transcribed[track.speaker] = try await transcribeTrack(
+                    track, language: language, client: client, workDirectory: workDirectory, cache: cache)
+            }
+            let segments = vocabulary.correct(
+                TranscriptAssembler.assemble(me: transcribed[.me] ?? [], them: transcribed[.them] ?? []))
 
             // Raw tracks are deleted last: any failure before this point leaves everything retryable.
             try exportVerifiedAudio(in: folder)
             metadata.transcription = TranscriptionStatus(
-                state: .done, model: GroqClient.defaultModel, language: storedLanguage, completedAt: Date())
+                state: .done, model: modelDescription, language: storedLanguage, completedAt: Date())
             try TranscriptRenderer.markdown(segments, metadata: metadata)
                 .write(to: folder.appending(path: MeetingFile.transcriptMarkdown.rawValue), atomically: true, encoding: .utf8)
             try TranscriptRenderer.json(segments, metadata: metadata)
@@ -185,51 +213,105 @@ actor TranscriptionPipeline {
             .first { FileManager.default.fileExists(atPath: $0.path) }
     }
 
+    /// A track and the chunks its speech is sent in (none when the track is missing).
+    private struct TrackPlan {
+        let url: URL?
+        let speaker: Speaker
+        let chunks: [SpeechChunk]
+
+        init(_ url: URL?, speaker: Speaker) throws {
+            self.url = url
+            self.speaker = speaker
+            guard let url else {
+                chunks = []
+                return
+            }
+            let pieces = SpeechPlan.pieces(
+                levels: try AudioFileTools.windowLevelsDB(of: url), windowDuration: AudioFileTools.levelWindowDuration,
+                totalDuration: try AudioFileTools.duration(of: url), thresholdDB: TranscriptionPipeline.segmentSilenceThresholdDB)
+            chunks = SpeechPlan.chunks(pieces)
+        }
+    }
+
+    /// "whisper-large-v3", or "whisper-large-v3, whisper-large-v3-turbo" when the fallback answered too.
+    private var modelDescription: String {
+        ([GroqClient.defaultModel] + modelsUsed.subtracting([GroqClient.defaultModel]).sorted()).joined(separator: ", ")
+    }
+
     private func transcribeTrack(
-        _ source: URL?, speaker: Speaker, language: String?, client: GroqClient, workDirectory: URL, cache: ChunkCache
+        _ track: TrackPlan, language: String?, client: GroqClient, workDirectory: URL, cache: ChunkCache
     ) async throws -> [TranscriptSegment] {
-        guard let url = source else { return [] }
-        let pieces = SpeechPlan.pieces(
-            levels: try AudioFileTools.windowLevelsDB(of: url), windowDuration: AudioFileTools.levelWindowDuration,
-            totalDuration: try AudioFileTools.duration(of: url), thresholdDB: Self.segmentSilenceThresholdDB)
-        let chunks = SpeechPlan.chunks(pieces)
+        guard let url = track.url else { return [] }
+        let speaker = track.speaker
+        let onEvent: @Sendable (GroqClient.Event) async -> Void = { [weak self] in await self?.note($0) }
         var results: [Int: [TranscriptSegment]] = [:]
-        try await withThrowingTaskGroup(of: (Int, [TranscriptSegment]).self) { group in
+        try await withThrowingTaskGroup(of: (Int, ChunkResult).self) { group in
             var inFlight = 0
-            for chunk in chunks {
-                if inFlight >= Self.chunkConcurrency, let (index, segments) = try await group.next() {
-                    results[index] = segments
+            for chunk in track.chunks {
+                if inFlight >= Self.chunkConcurrency, let (index, result) = try await group.next() {
+                    results[index] = result.segments
+                    chunkDone(model: result.model)
                     inFlight -= 1
                 }
                 if let cached = cache.segments(speaker: speaker, chunk: chunk) {
                     results[chunk.index] = cached
+                    chunkDone(model: nil)
                     continue
                 }
                 group.addTask {
-                    let (index, segments) = try await Self.transcribeChunk(
-                        chunk, of: url, speaker: speaker, language: language, client: client, workDirectory: workDirectory)
-                    cache.store(segments, speaker: speaker, chunk: chunk)
-                    return (index, segments)
+                    let result = try await Self.transcribeChunk(
+                        chunk, of: url, speaker: speaker, language: language, client: client,
+                        workDirectory: workDirectory, onEvent: onEvent)
+                    cache.store(result.segments, speaker: speaker, chunk: chunk)
+                    return (chunk.index, result)
                 }
                 inFlight += 1
             }
-            for try await (index, segments) in group {
-                results[index] = segments
+            for try await (index, result) in group {
+                results[index] = result.segments
+                chunkDone(model: result.model)
             }
         }
-        return chunks.flatMap { results[$0.index] ?? [] }
+        return track.chunks.flatMap { results[$0.index] ?? [] }
+    }
+
+    private func chunkDone(model: String?) {
+        if let model { modelsUsed.insert(model) }
+        status.progress?.done += 1
+        status.progress?.waitingUntil = nil
+        publish()
+    }
+
+    private func note(_ event: GroqClient.Event) {
+        switch event {
+        case let .switchedModel(from, to):
+            logger.notice("Groq rate limit on \(from, privacy: .public); switching to \(to, privacy: .public)")
+        case let .waitingForRateLimit(model, seconds):
+            logger.notice("Groq rate limit on every model; waiting \(seconds, privacy: .public) s for \(model, privacy: .public)")
+            let until = Date().addingTimeInterval(seconds)
+            let latest = max(until, status.progress?.waitingUntil ?? until)
+            status.progress?.waitingUntil = latest
+            publish()
+        }
+    }
+
+    private struct ChunkResult: Sendable {
+        let segments: [TranscriptSegment]
+        let model: String
     }
 
     private static func transcribeChunk(
-        _ chunk: SpeechChunk, of url: URL, speaker: Speaker, language: String?, client: GroqClient, workDirectory: URL
-    ) async throws -> (Int, [TranscriptSegment]) {
+        _ chunk: SpeechChunk, of url: URL, speaker: Speaker, language: String?, client: GroqClient, workDirectory: URL,
+        onEvent: @escaping @Sendable (GroqClient.Event) async -> Void
+    ) async throws -> ChunkResult {
         let chunkURL = workDirectory.appending(path: "\(speaker.rawValue)-\(chunk.index).m4a")
         try AudioFileTools.exportM4A(from: url, to: chunkURL, ranges: chunk.pieces.map { ($0.start, $0.duration) })
         defer { try? FileManager.default.removeItem(at: chunkURL) }
-        let raw = try await client.transcribe(fileURL: chunkURL, language: language)
-        let segments = TranscriptAssembler.segments(from: raw, chunk: chunk, speaker: speaker)
+        let transcription = try await client.transcription(
+            fileURL: chunkURL, fallbackModel: GroqClient.fallbackModel, language: language, onEvent: onEvent)
+        let segments = TranscriptAssembler.segments(from: transcription.segments, chunk: chunk, speaker: speaker)
         // A level that cannot be read keeps the segment: losing speech is worse than keeping a guess.
-        return (chunk.index, segments.filter { (try? isAudible($0, in: url)) ?? true })
+        return ChunkResult(segments: segments.filter { (try? isAudible($0, in: url)) ?? true }, model: transcription.model)
     }
 
     /// Whisper invents text ("Gracias.") over silence. Calibrated on a real Meet test: invented

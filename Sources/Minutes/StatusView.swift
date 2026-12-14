@@ -120,7 +120,12 @@ struct StatusView: View {
                 Text(last.name).font(.headline)
                 switch last.state {
                 case .transcribing:
-                    Label("Guardando y transcribiendo…", systemImage: "ellipsis.circle")
+                    if coordinator.transcription.active == last.folder.lastPathComponent,
+                       let progress = coordinator.transcription.progress {
+                        Label(progress.summary, systemImage: "ellipsis.circle")
+                    } else {
+                        Label("Guardando y transcribiendo…", systemImage: "ellipsis.circle")
+                    }
                 case .ready:
                     Label {
                         Text("Transcripción lista")

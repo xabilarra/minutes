@@ -107,7 +107,7 @@ Folder, file and speaker names are Spanish: *Reuniones* = meetings, *transcripci
 
 - macOS 15 or later
 - Xcode 16 or later (Swift 6) to build
-- A [Groq API key](https://console.groq.com/keys): `whisper-large-v3` costs around $0.11 per audio hour at the time of writing, and a meeting has two tracks, of which only the speech is uploaded. The free plan caps audio per hour (7200 s at the time of writing), so a long meeting may wait for the quota to free up; the paid plan lifts it
+- A [Groq API key](https://console.groq.com/keys): `whisper-large-v3` costs around $0.11 per audio hour at the time of writing, and a meeting has two tracks, of which only the speech is uploaded. The free plan caps audio per hour (7200 s at the time of writing), so when `whisper-large-v3` runs out Minutes switches to `whisper-large-v3-turbo`, which has its own quota, and only waits when both are used up; the pill shows the chunks done and until when it waits. The paid plan lifts the cap
 
 ## 🛠️ Install
 

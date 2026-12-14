@@ -42,7 +42,14 @@ final class RecordingIndicator {
     }
 
     func showTranscribing(folder: URL) {
-        show(.transcribing(folder), hideAfter: nil)
+        show(.transcribing(folder, progress: nil), hideAfter: nil)
+    }
+
+    /// Replaces "Guardando y transcribiendo…" with the chunk count and any Groq wait, while the pill
+    /// still shows that meeting.
+    func updateTranscriptionProgress(folder: URL, summary: String?) {
+        guard case .transcribing(let shown, let current) = model.state, shown == folder, current != summary else { return }
+        show(.transcribing(folder, progress: summary), hideAfter: nil)
     }
 
     /// Skipped while a new recording is running so its Stop button stays on screen.
@@ -135,7 +142,7 @@ private final class IndicatorModel: ObservableObject {
     enum State: Equatable {
         case hidden
         case recording(appName: String, since: Date, stopDeadline: Date?)
-        case transcribing(URL)
+        case transcribing(URL, progress: String?)
         case ready(URL)
         case failed(URL)
     }
@@ -206,9 +213,13 @@ private struct IndicatorView: View {
                 }
             Button("Detener", action: actions.stop)
                 .buttonStyle(PillButtonStyle(tint: .red))
-        case .transcribing(let folder):
+        case .transcribing(let folder, let progress):
             ProgressView().controlSize(.small)
-            Text("Guardando y transcribiendo…").font(.callout)
+            if let progress {
+                Text(verbatim: progress).font(.callout.monospacedDigit())
+            } else {
+                Text("Guardando y transcribiendo…").font(.callout)
+            }
             Button("Abrir carpeta") { actions.openFolder(folder) }
                 .buttonStyle(PillButtonStyle())
         case .ready(let folder):
