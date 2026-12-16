@@ -1,4 +1,4 @@
-// swift-tools-version: 6.0
+// swift-tools-version: 6.2
 import PackageDescription
 
 let package = Package(
@@ -6,6 +6,10 @@ let package = Package(
     platforms: [.macOS(.v15)],
     products: [
         .executable(name: "Minutes", targets: ["Minutes"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/FluidInference/FluidAudio.git",
+                 revision: "e2097ea7cca9e1457c927d16e3aea97053f0e3b0", traits: []),
     ],
     targets: [
         // Pure, deterministic logic: detection, storage layout, transcription assembly, Groq client.
@@ -18,7 +22,7 @@ let package = Package(
         // Menu bar app: orchestration, settings, keychain, notifications.
         .executableTarget(
             name: "Minutes",
-            dependencies: ["MinutesCore", "MinutesCapture"]
+            dependencies: ["MinutesCore", "MinutesCapture", .product(name: "FluidAudio", package: "FluidAudio")]
         ),
         .testTarget(name: "MinutesCoreTests", dependencies: ["MinutesCore"]),
         .testTarget(name: "MinutesTests", dependencies: ["Minutes", "MinutesCore", "MinutesCapture"]),
