@@ -7,6 +7,7 @@ enum SettingsKey {
     static let recordVideo = "recordVideo"
     static let videoRetentionDays = "videoRetentionDays"
     static let videoSource = "videoSource"
+    static let transcriptionProvider = "transcriptionProvider"
     static let transcriptionLanguage = "transcriptionLanguage"
     static let transcriptionVocabulary = "transcriptionVocabulary"
     static let didRequestSystemAudio = "didRequestSystemAudio"
@@ -24,6 +25,10 @@ enum VideoSource: String {
     case window
     /// The whole display showing the meeting: also includes what the user presents.
     case display
+}
+
+enum TranscriptionProvider: String, Sendable {
+    case local, groq
 }
 
 /// Languages offered for transcription (Whisper ISO 639-1 codes); "auto" lets Whisper detect it.
@@ -60,6 +65,10 @@ struct AppSettings {
 
     var videoSource: VideoSource {
         VideoSource(rawValue: defaults.string(forKey: SettingsKey.videoSource) ?? "") ?? .activeDisplay
+    }
+
+    var transcriptionProvider: TranscriptionProvider {
+        TranscriptionProvider(rawValue: defaults.string(forKey: SettingsKey.transcriptionProvider) ?? "") ?? .local
     }
 
     /// ISO 639-1 code sent to Whisper, or nil to let it detect the language.

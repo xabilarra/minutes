@@ -5,6 +5,106 @@ import MinutesCore
 import Testing
 @testable import Minutes
 
+extension TranscriptionPipelineTests {
+    private func meeting(in root: URL) throws -> URL {
+        let folder = root.appending(path: "Test", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try MetadataStore.write(MeetingMetadata(
+            appName: "Test", appBundleID: nil, title: nil, windowTitle: nil,
+            trigger: "manual", startedAt: Date(), hasVideo: false), to: folder)
+        return folder
+    }
+
+    @Test(arguments: [nil, "local", "unknown"] as [String?])
+    func recoveryWithoutCloudConsentNeverReadsAStoredKey(pin: String?) async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try meeting(in: root)
+        var metadata = try MetadataStore.read(from: folder)
+        metadata.transcription.provider = pin
+        try MetadataStore.write(metadata, to: folder)
+        let read = Flag(false)
+        let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
+        let pipeline = TranscriptionPipeline(
+            root: root, selectedProvider: { .groq }, apiKeyProvider: { read.value = true; return "gsk_test" },
+            makeClient: { GroqClient(apiKey: $0, transport: FakeGroqTransport()) },
+            onStatus: { _ in }, onFinished: { _, failure in continuation.yield(failure == nil) })
+        var results = finished.makeAsyncIterator()
+        await pipeline.resumePending()
+        #expect(await results.next() == true)
+        #expect(!read.value)
+        #expect(try MetadataStore.read(from: folder).transcription.model == LocalTranscription.model)
+    }
+
+    @Test func localFailureStaysLocalAfterOptInAndKeySave() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try meeting(in: root)
+        try writeTone(to: folder.appending(path: MeetingFile.micRaw.rawValue), seconds: 3, leadingSilence: 20)
+        try writeTone(to: folder.appending(path: MeetingFile.systemRaw.rawValue), seconds: 3)
+        let downloaded = Flag(false)
+        let cloud = Flag(false)
+        let statuses = StatusLog()
+        let local = LocalTranscription(modelRoot: root, load: { _ in
+            guard downloaded.value else { return nil }
+            return { _ in
+                if !cloud.value { throw CocoaError(.fileReadUnknown) }
+                return [.init(text: "hola", start: 0, end: 2)]
+            }
+        }, download: { _ in downloaded.value = true })
+        let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
+        let pipeline = TranscriptionPipeline(
+            root: root, local: local, selectedProvider: { cloud.value ? .groq : .local },
+            apiKeyProvider: { Issue.record("Unexpected Keychain access"); return nil },
+            languageProvider: { "es" }, vocabularyProvider: { "Hola" },
+            onStatus: { statuses.record($0) }, onFinished: { _, failure in continuation.yield(failure == nil) })
+        var results = finished.makeAsyncIterator()
+        await pipeline.enqueueNew(folder, provider: .local)
+        #expect(await results.next() == false)
+        #expect(statuses.all.contains { $0.progress?.downloading == true })
+        #expect(exists(folder, .micRaw))
+        #expect(try MetadataStore.read(from: folder).transcription.provider == "local")
+        cloud.value = true
+        await pipeline.retryFailed(groqOnly: true)
+        await pipeline.retryFailed()
+        #expect(await results.next() == true)
+        let status = try MetadataStore.read(from: folder).transcription
+        #expect(status.model == LocalTranscription.model && status.language == "auto")
+        let markdown = try String(contentsOf: folder.appending(path: MeetingFile.transcriptMarkdown.rawValue), encoding: .utf8)
+        #expect(markdown.contains("[00:00:19] Yo: Hola"))
+        #expect(markdown.contains("Ellos: Hola"))
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["MINUTES_SMOKE_WAV"] != nil))
+    func realPipelineSmoke() async throws {
+        let fixture = try #require(ProcessInfo.processInfo.environment["MINUTES_SMOKE_WAV"])
+        let models = try #require(ProcessInfo.processInfo.environment["MINUTES_SMOKE_MODELS"])
+        try #require(fixture.hasPrefix("/") && models.hasPrefix("/") && models != "/")
+        let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = try meeting(in: root)
+        let source = try AVAudioFile(forReading: URL(fileURLWithPath: fixture))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: source.processingFormat, frameCapacity: AVAudioFrameCount(source.length)))
+        try source.read(into: buffer)
+        try AVAudioFile(forWriting: folder.appending(path: MeetingFile.micRaw.rawValue),
+                        settings: source.processingFormat.settings).write(from: buffer)
+        let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
+        let pipeline = TranscriptionPipeline(
+            root: root, local: LocalTranscription(modelRoot: URL(fileURLWithPath: models, isDirectory: true)),
+            apiKeyProvider: { Issue.record("Unexpected Keychain access"); return nil },
+            onStatus: { _ in }, onFinished: { _, failure in continuation.yield(failure == nil) })
+        var results = finished.makeAsyncIterator()
+        await pipeline.enqueueNew(folder, provider: .local)
+        try #require(await results.next() == true)
+        let markdown = try String(contentsOf: folder.appending(path: MeetingFile.transcriptMarkdown.rawValue), encoding: .utf8)
+        let hasSpeech = markdown.contains("Yo: ")
+        #expect(hasSpeech)
+        #expect(exists(folder, .micAudio) && exists(folder, .transcriptJSON))
+        #expect(try MetadataStore.read(from: folder).transcription.model == LocalTranscription.model)
+    }
+
+}
+
 @Suite struct TranscriptionPipelineTests {
     @Test func keepsBothRawTracksUntilTheTranscriptIsWrittenSoARetryKeepsEveryLine() async throws {
         let root = FileManager.default.temporaryDirectory
@@ -23,7 +123,7 @@ import Testing
         let failSystemExport = Flag(true)
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             makeClient: { GroqClient(apiKey: $0, transport: FakeGroqTransport(), sleeper: { _ in }) },
             exportFinalAudio: { source, destination in
@@ -36,7 +136,7 @@ import Testing
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == true)
         #expect(exists(folder, .micRaw))
         #expect(exists(folder, .systemRaw))
@@ -75,7 +175,7 @@ import Testing
         let statuses = StatusLog()
         let (finished, continuation) = AsyncStream.makeStream(of: String?.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             makeClient: { GroqClient(apiKey: $0, transport: RateLimitedFirstTransport(limitedRequests: 2), sleeper: { _ in }) },
             onStatus: { statuses.record($0) },
@@ -83,7 +183,7 @@ import Testing
         var results = finished.makeAsyncIterator()
 
         let before = Date()
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == .some(nil))
 
         let progress = statuses.all.compactMap(\.progress)
@@ -111,14 +211,14 @@ import Testing
         let transport = FailingThemOnceTransport()
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             makeClient: { GroqClient(apiKey: $0, transport: transport, sleeper: { _ in }) },
             onStatus: { _ in },
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == true)
         await pipeline.retryFailed()
         #expect(await results.next() == false)
@@ -154,7 +254,7 @@ import Testing
         let language = LanguageBox("es")
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             languageProvider: { language.value },
             makeClient: { GroqClient(apiKey: $0, transport: transport, sleeper: { _ in }) },
@@ -162,7 +262,7 @@ import Testing
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == true)
         language.value = "en"
         await pipeline.retryFailed()
@@ -187,7 +287,7 @@ import Testing
 
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             makeClient: {
                 GroqClient(apiKey: $0, transport: FixedGroqTransport(segments: [
@@ -198,7 +298,7 @@ import Testing
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == false)
         let markdown = try String(
             contentsOf: folder.appending(path: MeetingFile.transcriptMarkdown.rawValue), encoding: .utf8)
@@ -225,14 +325,14 @@ import Testing
         let transport = RecordingGroqTransport()
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             makeClient: { GroqClient(apiKey: $0, transport: transport, sleeper: { _ in }) },
             onStatus: { _ in },
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == false)
         #expect(await transport.bodies.count == 1)
         // 1 s of context before the speech and after it, through the end of the track: 4 s of 23 s.
@@ -261,7 +361,7 @@ import Testing
         let transport = RecordingGroqTransport()
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             languageProvider: { language },
             makeClient: { GroqClient(apiKey: $0, transport: transport, sleeper: { _ in }) },
@@ -269,7 +369,7 @@ import Testing
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == false)
         let body = try #require(await transport.bodies.first)
         #expect(body.contains("name=\"language\"") == sendsLanguage)
@@ -298,7 +398,7 @@ import Testing
         let transport = RecordingGroqTransport()
         let (finished, continuation) = AsyncStream.makeStream(of: Bool.self)
         let pipeline = TranscriptionPipeline(
-            root: root,
+            root: root, selectedProvider: { .groq },
             apiKeyProvider: { "gsk_test" },
             vocabularyProvider: { vocabulary },
             makeClient: { GroqClient(apiKey: $0, transport: transport, sleeper: { _ in }) },
@@ -306,7 +406,7 @@ import Testing
             onFinished: { _, failure in continuation.yield(failure != nil) })
         var results = finished.makeAsyncIterator()
 
-        await pipeline.enqueue(folder)
+        await pipeline.enqueueNew(folder, provider: .groq)
         #expect(await results.next() == false)
         let body = try #require(await transport.bodies.first)
         #expect(!body.contains("name=\"prompt\""))
@@ -473,12 +573,14 @@ private actor RecordingGroqTransport: HTTPTransport {
         let folder = FileManager.default.temporaryDirectory
             .appending(path: "MinutesCacheTests-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: folder) }
-        let cache = ChunkCache(folder: folder, language: "es")
+        let cache = ChunkCache(folder: folder, language: "es", provider: .groq)
         let cached = SpeechChunk(index: 0, pieces: [AudioPiece(start: 10, duration: 5), AudioPiece(start: 60, duration: 5)])
         let segments = [TranscriptSegment(speaker: .me, start: 10, end: 12, text: "hola")]
         cache.store(segments, speaker: .me, chunk: cached)
 
         #expect(cache.segments(speaker: .me, chunk: cached) == segments)
+        let local = ChunkCache(folder: folder, language: "es", provider: .local)
+        #expect(local.segments(speaker: .me, chunk: cached) == nil)
         // Same index, first start, total and count; the second piece starts elsewhere.
         let moved = SpeechChunk(index: 0, pieces: [AudioPiece(start: 10, duration: 5), AudioPiece(start: 90, duration: 5)])
         #expect(cache.segments(speaker: .me, chunk: moved) == nil)

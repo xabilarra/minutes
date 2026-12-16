@@ -10,14 +10,14 @@
 [![Español](https://img.shields.io/badge/README-Español-C2185B?style=flat-square)](README.es.md)
 
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?style=for-the-badge&logo=apple&logoColor=white)](#-requisitos)
-[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=for-the-badge&logo=swift&logoColor=white)](Package.swift)
+[![Swift 6.2](https://img.shields.io/badge/Swift-6.2-F05138?style=for-the-badge&logo=swift&logoColor=white)](Package.swift)
 [![Licencia: MIT](https://img.shields.io/badge/Licencia-MIT-6B40BF?style=for-the-badge)](LICENSE)
 
 <img src="docs/images/hero-es.jpg" alt="La ventana de Minutes y la pastilla flotante de grabación" width="100%">
 
 </div>
 
-Minutes es una app nativa y diminuta para la barra de menús de macOS. Detecta cuándo empieza una llamada, la graba **sin entrar en la reunión**, la transcribe con Groq al colgar y te lo deja todo en tu Mac como archivos normales: vídeo, dos pistas de audio y una transcripción en Markdown lista para pegar en tu agente de IA.
+Minutes es una app nativa y diminuta para la barra de menús de macOS. Detecta cuándo empieza una llamada, la graba **sin entrar en la reunión**, la transcribe en tu Mac al colgar y te lo deja todo en tu Mac como archivos normales: vídeo, dos pistas de audio y una transcripción en Markdown lista para pegar en tu agente de IA.
 
 ## ⚡ Empieza en un minuto
 
@@ -29,7 +29,7 @@ open /Applications/Minutes.app
 ```
 
 1. Concede **Micrófono**, **Grabación de pantalla y audio del sistema** y **Audio del sistema** desde la ventana de Minutes.
-2. Pega tu [clave de API de Groq](https://console.groq.com/keys). Se queda en el Llavero de macOS.
+2. Deja **Motor de transcripción → Local (Parakeet V3)**. La primera transcripción necesita internet para descargar el modelo una sola vez.
 3. Entra en una llamada. Minutes empieza a grabar solo.
 
 ## ✨ Qué hace
@@ -40,10 +40,10 @@ open /Applications/Minutes.app
 | 🎧 **Dos pistas limpias** | Tu micrófono (**Yo**) y los demás participantes (**Ellos**) se graban por separado con un *process tap* de Core Audio, así la transcripción sabe quién dijo qué. |
 | 🖥️ **Vídeo nítido** | La pantalla que estás mirando, empezando por la de la reunión (sigue grabando aunque cierres y vuelvas a abrir la reunión), la ventana que estás mirando, solo la ventana de la reunión o la pantalla completa, a resolución nativa hasta 2560 px, HEVC por hardware, unos 0,5 GB por hora. |
 | 📋 **Listo para tu agente** | Transcripciones en Markdown y JSON con marcas de tiempo alineadas con el vídeo. Al colgar, un clic para copiar el texto o la ruta del archivo. |
-| 🧹 **Transcripciones limpias** | Se saltan los silencios, se filtran las frases que Whisper se inventa y se quita de tus líneas el eco de tus altavoces. Los nombres que añadas al **Vocabulario** salen bien escritos. |
-| 🔒 **Local y privado** | Las grabaciones y transcripciones nunca salen de tu Mac; solo los trozos de audio van a Groq para transcribirse. Sin cuenta ni telemetría. |
-| 🪶 **Ligerísimo** | Una app SwiftUI de 3 MB. La captura y la compresión usan los frameworks de macOS y el chip multimedia. |
-| 🌍 **Bilingüe** | Interfaz en español e inglés. Transcribe en tu idioma o deja que Whisper lo detecte. |
+| 🧹 **Transcripciones limpias** | Se saltan los silencios y se quita de tus líneas el eco de tus altavoces. Los nombres que añadas al **Vocabulario** salen bien escritos. |
+| 🔒 **Local por defecto** | FluidAudio ejecuta Parakeet V3 en tu Mac. Sin Python, suscripciones ni cuotas de transcripción. |
+| 🪶 **Ligerísimo** | App nativa en SwiftUI. La captura y la compresión usan los frameworks de macOS y el chip multimedia. |
+| 🌍 **Bilingüe** | Interfaz en español e inglés. Detección automática del idioma. |
 
 ## 🟣 La pastilla flotante
 
@@ -65,7 +65,7 @@ Minutes muestra una pequeña pastilla bajo la barra de menús. Se ve encima de l
 flowchart LR
     A["📞 Una app de reuniones<br/>coge el micrófono"] -->|3 s| B["⏺️ Grabando<br/>micro · audio del sistema · vídeo"]
     B -->|"la app suelta el micro · 45 s"| C["💾 Guardado en local<br/>yo.m4a · ellos.m4a · video.mp4"]
-    C --> D["✍️ Groq Whisper<br/>large-v3"]
+    C --> D["✍️ Parakeet V3 local<br/>o Groq opcional"]
     D --> E["📄 transcripcion.md<br/>transcripcion.json"]
     E --> F["📋 Copiar texto o ruta<br/>→ tu agente de IA"]
 ```
@@ -73,7 +73,9 @@ flowchart LR
 - **Detección**: cada segundo consulta a Core Audio qué procesos usan la entrada de audio y los compara con las apps de reuniones conocidas. Las pestañas del navegador solo cuentan si el título de la ventana parece una reunión.
 - **Audio**: un *process tap* global y privado graba el audio del sistema, y `AVAudioEngine` graba el micrófono; ambos en mono a 16 kHz, alineados con el reloj del sistema.
 - **Vídeo**: ScreenCaptureKit y `AVAssetWriter` (HEVC), escrito como película fragmentada que sobrevive a un cierre inesperado y convertida a MP4 al final. Las ventanas de Minutes nunca salen en el vídeo.
-- **Transcripción** al terminar la llamada: solo se envía la voz de cada pista (los silencios de 3 s o más, mientras habla el otro, no se suben; en reuniones reales es menos de la mitad del audio), en trozos de hasta 10 minutos; se descartan los segmentos sobre silencio y las alucinaciones típicas de Whisper, y se quita el eco de los demás de tu micrófono.
+- **Transcripción**: Minutes procesa cada pista por separado, omite los silencios largos y restaura los tiempos originales. Ambos motores conservan las etiquetas Yo/Ellos y aplican tu vocabulario en el Mac.
+
+**Groq es opcional.** Antes de grabar, elige **Motor de transcripción → Groq (envía audio a la nube)** y añade tu [clave de API](https://console.groq.com/keys) al Llavero. Groq recibe fragmentos de audio de ambas pistas. Puedes elegir el idioma de Whisper; se aplican las tarifas y los límites de Groq.
 
 ## 📁 Qué obtienes
 
@@ -106,8 +108,7 @@ Los vídeos van a la Papelera pasado el tiempo que elijas (7, 30, 90 días o nun
 ## 📋 Requisitos
 
 - macOS 15 o posterior
-- Xcode 16 o posterior (Swift 6) para compilar
-- Una [clave de API de Groq](https://console.groq.com/keys): `whisper-large-v3` cuesta unos 0,11 $ por hora de audio en el momento de escribir esto, y cada reunión tiene dos pistas, de las que solo se sube la voz. El plan gratuito limita el audio por hora (7200 s cuando se escribió esto), así que cuando `whisper-large-v3` se agota Minutes pasa a `whisper-large-v3-turbo`, que tiene su propia cuota, y solo espera si se agotan las dos; la pastilla muestra los trozos hechos y hasta cuándo espera. El plan de pago quita el límite
+- Xcode con Swift 6.2 o posterior para compilar
 
 ## 🛠️ Instalación
 
@@ -121,12 +122,12 @@ Minutes vive en la barra de menús (icono de onda). En Macs con muchos iconos pu
 
 ## 🔒 Privacidad y uso responsable
 
-- Las grabaciones y transcripciones se quedan en tu Mac. Solo los trozos de audio se envían a Groq para transcribirlos.
+- En modo local, Minutes no envía audio ni cambia a Groq si hay un error. Elegir Groq o guardar una clave no envía reuniones locales pendientes o fallidas.
 - Las leyes sobre grabaciones cambian de un país a otro: en algunos sitios **todos los participantes deben dar su consentimiento**. Minutes no se anuncia en la llamada, así que avisa de que estás grabando.
 
 ## 🚧 Limitaciones
 
-- Solo macOS. La transcripción necesita Groq; todavía no hay modelo local.
+- Solo macOS. El modelo se conserva en `~/Library/Application Support/Minutes/Models/`.
 - Distingue entre "tú" y "los demás"; no identifica nombres concretos.
 - Los nombres de carpetas y archivos están en español.
 

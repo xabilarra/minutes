@@ -23,6 +23,7 @@ struct MinutesApp: App {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let coordinator = RecordingCoordinator()
+    private static let statusContentRect = NSRect(x: 0, y: 0, width: 560, height: 900)
     private var statusWindow: NSWindow?
     private var launchedAsLoginItem = false
 
@@ -106,17 +107,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusWindow = window
         if !window.isVisible, let target = screen ?? Self.screenUnderPointer() {
             let visible = target.visibleFrame
-            window.setFrameOrigin(NSPoint(
-                x: visible.midX - window.frame.width / 2, y: visible.midY - window.frame.height / 2))
+            var frame = window.frameRect(forContentRect: Self.statusContentRect)
+            frame.size.height = min(frame.height, visible.height)
+            frame.origin = NSPoint(x: visible.midX - frame.width / 2, y: visible.midY - frame.height / 2)
+            window.setFrame(frame, display: false)
         }
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
     }
 
     private func makeStatusWindow() -> NSWindow {
-        let window = NSWindow(contentViewController: NSHostingController(rootView: StatusView(coordinator: coordinator)))
+        // AppKit owns the viewport. Letting SwiftUI resize the window during layout can
+        // invalidate the hosting view's safe area and start another constraints pass.
+        let window = NSWindow(
+            contentRect: Self.statusContentRect,
+            styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ScrollView { StatusView(coordinator: coordinator) })
+        host.sizingOptions = []
+        window.contentView = host
         window.title = "Minutes"
-        window.styleMask = [.titled, .closable, .miniaturizable]
         window.isReleasedWhenClosed = false
         return window
     }
@@ -180,6 +189,7 @@ private struct MenuContent: View {
 
         if let active = coordinator.transcription.active {
             Text("Transcribiendo \(active)…")
+            if let progress = coordinator.transcription.progress { Text(progress.summary) }
         }
         if coordinator.transcription.queued > 0 {
             Text("\(coordinator.transcription.queued) pendientes de transcribir")
@@ -219,10 +229,13 @@ private struct MenuContent: View {
             Text("Pantalla completa").tag(VideoSource.display)
         }
         .disabled(!recordVideo)
-        Picker("Idioma de la transcripción", selection: $transcriptionLanguage) {
-            Text("Detectar automáticamente").tag(TranscriptionLanguage.automatic)
-            ForEach(TranscriptionLanguage.options, id: \.code) { option in
-                Text(verbatim: option.name).tag(option.code)
+        ProviderPicker(coordinator: coordinator)
+        if coordinator.transcriptionProvider == .groq {
+            Picker("Idioma de la transcripción", selection: $transcriptionLanguage) {
+                Text("Detectar automáticamente").tag(TranscriptionLanguage.automatic)
+                ForEach(TranscriptionLanguage.options, id: \.code) { option in
+                    Text(verbatim: option.name).tag(option.code)
+                }
             }
         }
         Picker("Conservar vídeos", selection: $videoRetentionDays) {
@@ -231,9 +244,11 @@ private struct MenuContent: View {
             Text("90 días").tag(90)
             Text("Siempre").tag(0)
         }
-        Button(coordinator.hasGroqKey ? "Clave de Groq… (guardada)" : "Configurar clave de Groq…") {
-            NSApp.activate()
-            openWindow(id: GroqKeyView.windowID)
+        if coordinator.transcriptionProvider == .groq {
+            Button(coordinator.hasGroqKey ? "Clave de Groq… (guardada)" : "Configurar clave de Groq…") {
+                NSApp.activate()
+                openWindow(id: GroqKeyView.windowID)
+            }
         }
         Toggle("Abrir al iniciar sesión", isOn: Binding(
             get: { coordinator.launchAtLogin },
@@ -326,5 +341,18 @@ struct GroqKeyForm: View {
         } catch {
             message = String(localized: "No se pudo guardar la clave: \(error.localizedDescription)")
         }
+    }
+}
+
+struct ProviderPicker: View {
+    @ObservedObject var coordinator: RecordingCoordinator
+
+    var body: some View {
+        Picker("Motor de transcripción", selection: $coordinator.transcriptionProvider) {
+            Text("Local (Parakeet V3)").tag(TranscriptionProvider.local)
+            Text("Groq (envía audio a la nube)").tag(TranscriptionProvider.groq)
+        }
+        // Do not show Local as selected while an active Groq job can still send chunks.
+        .disabled(coordinator.isStarting || coordinator.isRecording || !coordinator.isTranscriptionIdle)
     }
 }
