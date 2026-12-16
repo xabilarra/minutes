@@ -7,14 +7,17 @@ public struct TranscriptionStatus: Codable, Equatable, Sendable {
     }
 
     public var state: State
+    /// Missing on legacy meetings, which must be processed locally.
+    public var provider: String?
     public var model: String?
     public var language: String?
     /// Last failure message, for display and retry decisions. Never contains secrets.
     public var error: String?
     public var completedAt: Date?
 
-    public init(state: State, model: String? = nil, language: String? = nil, error: String? = nil, completedAt: Date? = nil) {
+    public init(state: State, provider: String? = nil, model: String? = nil, language: String? = nil, error: String? = nil, completedAt: Date? = nil) {
         self.state = state
+        self.provider = provider
         self.model = model
         self.language = language
         self.error = error

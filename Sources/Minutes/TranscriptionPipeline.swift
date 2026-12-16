@@ -4,7 +4,7 @@ import MinutesCapture
 import MinutesCore
 import os
 
-/// Transcribes finished recordings one at a time with Groq and writes the transcript files.
+/// Transcribes finished recordings one at a time and writes the transcript files.
 ///
 /// A meeting's CAF tracks are converted to `yo.m4a` / `ellos.m4a` and deleted only after the
 /// transcript has been written, so a failed meeting can always be retried.
@@ -23,9 +23,11 @@ actor TranscriptionPipeline {
         var total: Int
         /// Set while every Groq model is rate limited: when the next request goes out.
         var waitingUntil: Date?
+        var downloading = false
 
         /// "Transcribiendo 3/11", plus "· límite de Groq, sigue a las 16:55" while waiting.
         var summary: String {
+            if downloading { return String(localized: "Descargando Parakeet V3…") }
             let count = String(localized: "Transcribiendo \(done)/\(total)")
             guard let waitingUntil else { return count }
             let time = waitingUntil.formatted(date: .omitted, time: .shortened)
@@ -63,6 +65,8 @@ actor TranscriptionPipeline {
     }()
 
     private let root: URL
+    private let local: LocalTranscription
+    private let selectedProvider: @Sendable () -> TranscriptionProvider
     private let apiKeyProvider: @Sendable () -> String?
     private let languageProvider: @Sendable () -> String?
     private let vocabularyProvider: @Sendable () -> String
@@ -83,6 +87,8 @@ actor TranscriptionPipeline {
     ///   - exportFinalAudio: converts a CAF track to its final m4a (tests inject failures).
     init(
         root: URL,
+        local: LocalTranscription = LocalTranscription(modelRoot: URL.applicationSupportDirectory.appending(path: "Minutes/Models")),
+        selectedProvider: @escaping @Sendable () -> TranscriptionProvider = { .local },
         apiKeyProvider: @escaping @Sendable () -> String?,
         languageProvider: @escaping @Sendable () -> String? = { nil },
         vocabularyProvider: @escaping @Sendable () -> String = { "" },
@@ -92,6 +98,8 @@ actor TranscriptionPipeline {
         onFinished: @escaping @Sendable (URL, String?) -> Void
     ) {
         self.root = root
+        self.local = local
+        self.selectedProvider = selectedProvider
         self.apiKeyProvider = apiKeyProvider
         self.languageProvider = languageProvider
         self.vocabularyProvider = vocabularyProvider
@@ -99,6 +107,22 @@ actor TranscriptionPipeline {
         self.exportFinalAudio = exportFinalAudio
         self.onStatus = onStatus
         self.onFinished = onFinished
+    }
+
+    /// Only a newly finished recording may opt in. Retries never inherit a new cloud preference.
+    func enqueueNew(_ folder: URL, provider: TranscriptionProvider) {
+        guard !queue.contains(folder), status.active != folder.lastPathComponent else { return }
+        do {
+            var metadata = try MetadataStore.read(from: folder)
+            if metadata.transcription.state == .pending, metadata.transcription.provider == nil {
+                metadata.transcription.provider = provider.rawValue
+                try MetadataStore.write(metadata, to: folder)
+            }
+        } catch {
+            onFinished(folder, error.localizedDescription)
+            return
+        }
+        enqueue(folder)
     }
 
     func enqueue(_ folder: URL) {
@@ -121,10 +145,11 @@ actor TranscriptionPipeline {
         refreshFailedCount()
     }
 
-    func retryFailed() {
+    func retryFailed(groqOnly: Bool = false) {
         for folder in meetingFolders() {
             guard let metadata = try? MetadataStore.read(from: folder),
-                  metadata.transcription.state == .failed
+                  metadata.transcription.state == .failed,
+                  !groqOnly || metadata.transcription.provider == TranscriptionProvider.groq.rawValue
             else { continue }
             enqueue(folder)
         }
@@ -150,24 +175,32 @@ actor TranscriptionPipeline {
         guard var metadata = try? MetadataStore.read(from: folder) else {
             return String(localized: "No se puede leer \(MeetingFile.metadata.rawValue) en \(folder.lastPathComponent).")
         }
-        // nil lets Whisper detect the language; read once so a meeting uses one language throughout.
-        let language = languageProvider()
+        // Both the meeting and the current preference must authorize cloud processing.
+        let provider: TranscriptionProvider = metadata.transcription.provider == TranscriptionProvider.groq.rawValue
+            && selectedProvider() == .groq ? .groq : .local
+        let model = provider == .local ? LocalTranscription.model : GroqClient.defaultModel
+        let language = provider == .groq ? languageProvider() : nil
         let storedLanguage = language ?? TranscriptionLanguage.automatic
         let vocabulary = TranscriptVocabulary(vocabularyProvider())
         metadata.transcription = TranscriptionStatus(
-            state: .transcribing, model: GroqClient.defaultModel, language: storedLanguage)
-        try? MetadataStore.write(metadata, to: folder)
+            state: .transcribing, provider: provider.rawValue, model: model, language: storedLanguage)
 
         let workDirectory = FileManager.default.temporaryDirectory
             .appending(path: "Minutes-\(UUID().uuidString)", directoryHint: .isDirectory)
         defer { try? FileManager.default.removeItem(at: workDirectory) }
         do {
-            guard let apiKey = apiKeyProvider(), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw PipelineError.missingAPIKey
+            try MetadataStore.write(metadata, to: folder)
+            let engine: Engine
+            if provider == .groq {
+                guard let apiKey = apiKeyProvider(), !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw PipelineError.missingAPIKey
+                }
+                engine = .groq(makeClient(apiKey), language: language)
+            } else {
+                engine = .local
             }
             try FileManager.default.createDirectory(at: workDirectory, withIntermediateDirectories: true)
-            let client = makeClient(apiKey)
-            let cache = ChunkCache(folder: folder, language: storedLanguage)
+            let cache = ChunkCache(folder: folder, language: storedLanguage, provider: provider)
             let tracks = try [
                 TrackPlan(Self.audioSource(.micRaw, .micAudio, in: folder), speaker: .me),
                 TrackPlan(Self.audioSource(.systemRaw, .systemAudio, in: folder), speaker: .them),
@@ -178,7 +211,7 @@ actor TranscriptionPipeline {
             var transcribed: [Speaker: [TranscriptSegment]] = [:]
             for track in tracks {
                 transcribed[track.speaker] = try await transcribeTrack(
-                    track, language: language, client: client, workDirectory: workDirectory, cache: cache)
+                    track, engine: engine, workDirectory: workDirectory, cache: cache)
             }
             let segments = vocabulary.correct(
                 TranscriptAssembler.assemble(me: transcribed[.me] ?? [], them: transcribed[.them] ?? []))
@@ -186,7 +219,8 @@ actor TranscriptionPipeline {
             // Raw tracks are deleted last: any failure before this point leaves everything retryable.
             try exportVerifiedAudio(in: folder)
             metadata.transcription = TranscriptionStatus(
-                state: .done, model: modelDescription, language: storedLanguage, completedAt: Date())
+                state: .done, provider: provider.rawValue, model: provider == .local ? model : modelDescription,
+                language: storedLanguage, completedAt: Date())
             try TranscriptRenderer.markdown(segments, metadata: metadata)
                 .write(to: folder.appending(path: MeetingFile.transcriptMarkdown.rawValue), atomically: true, encoding: .utf8)
             try TranscriptRenderer.json(segments, metadata: metadata)
@@ -199,7 +233,7 @@ actor TranscriptionPipeline {
         } catch {
             let message = error.localizedDescription
             metadata.transcription = TranscriptionStatus(
-                state: .failed, model: GroqClient.defaultModel, language: storedLanguage, error: message)
+                state: .failed, provider: provider.rawValue, model: model, language: storedLanguage, error: message)
             try? MetadataStore.write(metadata, to: folder)
             logger.error("Transcription failed for \(folder.lastPathComponent, privacy: .private(mask: .hash)): \(message, privacy: .private)")
             return message
@@ -238,17 +272,28 @@ actor TranscriptionPipeline {
         ([GroqClient.defaultModel] + modelsUsed.subtracting([GroqClient.defaultModel]).sorted()).joined(separator: ", ")
     }
 
+    private enum Engine: Sendable {
+        case local
+        case groq(GroqClient, language: String?)
+
+        var concurrency: Int {
+            switch self {
+            case .local: 1
+            case .groq: TranscriptionPipeline.chunkConcurrency
+            }
+        }
+    }
+
     private func transcribeTrack(
-        _ track: TrackPlan, language: String?, client: GroqClient, workDirectory: URL, cache: ChunkCache
+        _ track: TrackPlan, engine: Engine, workDirectory: URL, cache: ChunkCache
     ) async throws -> [TranscriptSegment] {
         guard let url = track.url else { return [] }
         let speaker = track.speaker
-        let onEvent: @Sendable (GroqClient.Event) async -> Void = { [weak self] in await self?.note($0) }
         var results: [Int: [TranscriptSegment]] = [:]
         try await withThrowingTaskGroup(of: (Int, ChunkResult).self) { group in
             var inFlight = 0
             for chunk in track.chunks {
-                if inFlight >= Self.chunkConcurrency, let (index, result) = try await group.next() {
+                if inFlight >= engine.concurrency, let (index, result) = try await group.next() {
                     results[index] = result.segments
                     chunkDone(model: result.model)
                     inFlight -= 1
@@ -259,9 +304,8 @@ actor TranscriptionPipeline {
                     continue
                 }
                 group.addTask {
-                    let result = try await Self.transcribeChunk(
-                        chunk, of: url, speaker: speaker, language: language, client: client,
-                        workDirectory: workDirectory, onEvent: onEvent)
+                    let result = try await self.transcribeChunk(
+                        chunk, of: url, speaker: speaker, engine: engine, workDirectory: workDirectory)
                     cache.store(result.segments, speaker: speaker, chunk: chunk)
                     return (chunk.index, result)
                 }
@@ -279,6 +323,11 @@ actor TranscriptionPipeline {
         if let model { modelsUsed.insert(model) }
         status.progress?.done += 1
         status.progress?.waitingUntil = nil
+        publish()
+    }
+
+    private func noteLocal(_ event: LocalTranscription.Event) {
+        status.progress?.downloading = event == .downloading
         publish()
     }
 
@@ -300,18 +349,23 @@ actor TranscriptionPipeline {
         let model: String
     }
 
-    private static func transcribeChunk(
-        _ chunk: SpeechChunk, of url: URL, speaker: Speaker, language: String?, client: GroqClient, workDirectory: URL,
-        onEvent: @escaping @Sendable (GroqClient.Event) async -> Void
+    private nonisolated func transcribeChunk(
+        _ chunk: SpeechChunk, of url: URL, speaker: Speaker, engine: Engine, workDirectory: URL
     ) async throws -> ChunkResult {
         let chunkURL = workDirectory.appending(path: "\(speaker.rawValue)-\(chunk.index).m4a")
         try AudioFileTools.exportM4A(from: url, to: chunkURL, ranges: chunk.pieces.map { ($0.start, $0.duration) })
         defer { try? FileManager.default.removeItem(at: chunkURL) }
+        guard case let .groq(client, language) = engine else {
+            let raw = try await local.transcribe(fileURL: chunkURL, chunk: chunk) { await self.noteLocal($0) }
+            return ChunkResult(segments: TranscriptAssembler.segments(from: raw, chunk: chunk, speaker: speaker),
+                               model: LocalTranscription.model)
+        }
         let transcription = try await client.transcription(
-            fileURL: chunkURL, fallbackModel: GroqClient.fallbackModel, language: language, onEvent: onEvent)
+            fileURL: chunkURL, fallbackModel: GroqClient.fallbackModel, language: language,
+            onEvent: { await self.note($0) })
         let segments = TranscriptAssembler.segments(from: transcription.segments, chunk: chunk, speaker: speaker)
         // A level that cannot be read keeps the segment: losing speech is worse than keeping a guess.
-        return ChunkResult(segments: segments.filter { (try? isAudible($0, in: url)) ?? true }, model: transcription.model)
+        return ChunkResult(segments: segments.filter { (try? Self.isAudible($0, in: url)) ?? true }, model: transcription.model)
     }
 
     /// Whisper invents text ("Gracias.") over silence. Calibrated on a real Meet test: invented
@@ -375,8 +429,10 @@ struct ChunkCache: Sendable {
 
     let directory: URL
     let language: String
+    let provider: TranscriptionProvider
 
-    init(folder: URL, language: String) {
+    init(folder: URL, language: String, provider: TranscriptionProvider) {
+        self.provider = provider
         directory = folder.appending(path: Self.directoryName, directoryHint: .isDirectory)
         self.language = language
     }
@@ -403,6 +459,7 @@ struct ChunkCache: Sendable {
         let layout = chunk.pieces.map { "\(Int(($0.start * 1000).rounded())):\(Int(($0.duration * 1000).rounded()))" }
         let digest = SHA256.hash(data: Data(layout.joined(separator: ",").utf8))
         let fingerprint = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
-        return directory.appending(path: "\(language)-\(speaker.rawValue)-\(chunk.index)-\(fingerprint).json")
+        let prefix = provider == .local ? LocalTranscription.model + "-" : ""
+        return directory.appending(path: "\(prefix)\(language)-\(speaker.rawValue)-\(chunk.index)-\(fingerprint).json")
     }
 }

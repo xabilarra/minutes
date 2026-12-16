@@ -36,6 +36,12 @@ final class RecordingCoordinator: ObservableObject {
     @Published private(set) var isStarting = false
     @Published private(set) var transcription = TranscriptionPipeline.Status()
     @Published private(set) var lastProblem: String?
+    @Published var transcriptionProvider = AppSettings().transcriptionProvider {
+        didSet {
+            UserDefaults.standard.set(transcriptionProvider.rawValue, forKey: SettingsKey.transcriptionProvider)
+            refreshGroqKeyState()
+        }
+    }
     @Published private(set) var hasGroqKey = false
     @Published private(set) var permissions = Permissions()
     @Published private(set) var launchAtLogin = LoginAgent.isEnabled
@@ -211,6 +217,7 @@ final class RecordingCoordinator: ObservableObject {
         }
         lastMeeting = LastMeeting(folder: session.folder, state: .transcribing)
         indicator.showTranscribing(folder: session.folder)
+        let provider = transcriptionProvider
         let finalization = Task { _ = await session.stop() }
         finalizations.insert(finalization)
         await finalization.value
@@ -218,7 +225,7 @@ final class RecordingCoordinator: ObservableObject {
         if !session.warnings.isEmpty {
             lastProblem = session.warnings.joined(separator: " ")
         }
-        await pipeline.enqueue(session.folder)
+        await pipeline.enqueueNew(session.folder, provider: provider)
     }
 
     /// Stops any recording and waits until every stopped recording has finished writing its files.
@@ -243,6 +250,7 @@ final class RecordingCoordinator: ObservableObject {
     private func makePipeline() -> TranscriptionPipeline {
         TranscriptionPipeline(
             root: AppSettings().meetingsRoot,
+            selectedProvider: { AppSettings().transcriptionProvider },
             apiKeyProvider: { KeychainStore.read(account: KeychainStore.groqAPIKeyAccount) },
             languageProvider: { AppSettings().transcriptionLanguage },
             vocabularyProvider: { AppSettings().transcriptionVocabulary },
@@ -377,7 +385,10 @@ final class RecordingCoordinator: ObservableObject {
     func saveGroqKey(_ key: String) throws {
         try KeychainStore.save(key, account: KeychainStore.groqAPIKeyAccount)
         refreshGroqKeyState()
-        retryFailedTranscriptions()
+        if transcriptionProvider == .groq {
+            let pipeline = self.pipeline
+            Task { await pipeline.retryFailed(groqOnly: true) }
+        }
     }
 
     func removeGroqKey() {
@@ -390,7 +401,7 @@ final class RecordingCoordinator: ObservableObject {
     }
 
     private func refreshGroqKeyState() {
-        hasGroqKey = KeychainStore.read(account: KeychainStore.groqAPIKeyAccount) != nil
+        hasGroqKey = transcriptionProvider == .groq && KeychainStore.read(account: KeychainStore.groqAPIKeyAccount) != nil
     }
 
     // MARK: Permissions

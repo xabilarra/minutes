@@ -10,14 +10,14 @@
 [![Español](https://img.shields.io/badge/README-Español-C2185B?style=flat-square)](README.es.md)
 
 [![macOS 15+](https://img.shields.io/badge/macOS-15%2B-000000?style=for-the-badge&logo=apple&logoColor=white)](#-requirements)
-[![Swift 6](https://img.shields.io/badge/Swift-6-F05138?style=for-the-badge&logo=swift&logoColor=white)](Package.swift)
+[![Swift 6.2](https://img.shields.io/badge/Swift-6.2-F05138?style=for-the-badge&logo=swift&logoColor=white)](Package.swift)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6B40BF?style=for-the-badge)](LICENSE)
 
 <img src="docs/images/hero-en.jpg" alt="The Minutes window and the floating recording indicator" width="100%">
 
 </div>
 
-Minutes is a tiny native menu-bar app for macOS. It notices when a call starts, records it **without joining the meeting**, transcribes it with Groq when you hang up, and leaves everything on your Mac as plain files: video, two audio tracks, and a Markdown transcript ready to paste into your AI agent.
+Minutes is a tiny native menu-bar app for macOS. It notices when a call starts, records it **without joining the meeting**, transcribes it on your Mac when you hang up, and leaves everything on your Mac as plain files: video, two audio tracks, and a Markdown transcript ready to paste into your AI agent.
 
 ## ⚡ Quickstart
 
@@ -29,7 +29,7 @@ open /Applications/Minutes.app
 ```
 
 1. Grant **Microphone**, **Screen & System Audio Recording** and **System audio** from the Minutes window.
-2. Paste your [Groq API key](https://console.groq.com/keys). It stays in your macOS Keychain.
+2. Leave **Transcription engine → Local (Parakeet V3)** selected. The first transcription needs internet for a one-time model download.
 3. Join a call. Minutes starts recording by itself.
 
 ## ✨ Features
@@ -40,10 +40,10 @@ open /Applications/Minutes.app
 | 🎧 **Two clean tracks** | Your microphone (**Yo**) and the other participants (**Ellos**) are recorded separately with a Core Audio process tap, so the transcript knows who said what. |
 | 🖥️ **Sharp video** | The screen you are looking at, starting with the one showing the meeting (it keeps recording if you close and reopen the meeting), the window you are looking at, only the meeting window, or the whole screen, native resolution up to 2560 px, hardware HEVC, about 0.5 GB per hour. |
 | 📋 **Agent-ready** | Markdown and JSON transcripts with timestamps that line up with the video. One click to copy the text or the file path when the call ends. |
-| 🧹 **Clean transcripts** | Silence is skipped, Whisper's invented phrases are filtered out, and your speakers' echo is removed from your lines. Names you add to the **Vocabulary** come out spelled right. |
-| 🔒 **Local and private** | Recordings and transcripts never leave your Mac; only audio chunks go to Groq to be transcribed. No account, no telemetry. |
-| 🪶 **Featherweight** | A 3 MB SwiftUI app. Capture and encoding run on macOS' own frameworks and media engine. |
-| 🌍 **Bilingual** | Spanish and English UI. Transcribe in your language or let Whisper detect it. |
+| 🧹 **Clean transcripts** | Silence is skipped, and your speakers' echo is removed from your lines. Names you add to the **Vocabulary** come out spelled right. |
+| 🔒 **Local by default** | FluidAudio runs Parakeet V3 on your Mac. No Python, subscriptions or transcription quotas. |
+| 🪶 **Featherweight** | Native SwiftUI app. Capture and encoding run on macOS' own frameworks and media engine. |
+| 🌍 **Bilingual** | Spanish and English UI. Automatic language detection. |
 
 ## 🟣 The floating pill
 
@@ -65,7 +65,7 @@ Minutes shows a small pill under the menu bar. It sits above full-screen meeting
 flowchart LR
     A["📞 A meeting app<br/>takes the microphone"] -->|3 s| B["⏺️ Recording<br/>mic · system audio · video"]
     B -->|"the app releases the mic · 45 s"| C["💾 Saved locally<br/>yo.m4a · ellos.m4a · video.mp4"]
-    C --> D["✍️ Groq Whisper<br/>large-v3"]
+    C --> D["✍️ Local Parakeet V3<br/>or optional Groq"]
     D --> E["📄 transcripcion.md<br/>transcripcion.json"]
     E --> F["📋 Copy text or path<br/>→ your AI agent"]
 ```
@@ -73,7 +73,9 @@ flowchart LR
 - **Detection** polls Core Audio's process list every second for apps whose audio input is running and matches them against known meeting apps. Browser tabs count only when the window title looks like a meeting.
 - **Audio**: a private global process tap records system audio and `AVAudioEngine` records the microphone, both as 16 kHz mono tracks aligned on the host clock.
 - **Video**: ScreenCaptureKit and `AVAssetWriter` (HEVC), written as a crash-tolerant fragmented movie and remuxed to MP4 at the end. Minutes' own windows are never recorded.
-- **Transcription** runs after the call: only the speech of each track is sent (silences of 3 s or more, while the other side talks, are not uploaded; in real meetings that is less than half the audio), in chunks of up to 10 minutes; segments over silence and known Whisper hallucinations dropped, microphone echo of the other side removed.
+- **Transcription**: Minutes processes each track separately, skips long silences and restores the original timestamps. Both engines preserve Yo/Ellos labels and apply your vocabulary on your Mac.
+
+**Groq is optional.** Before recording, choose **Transcription engine → Groq (sends audio to the cloud)** and add your [API key](https://console.groq.com/keys) to Keychain. Groq receives audio chunks from both tracks. You can choose the Whisper language; Groq pricing and limits apply.
 
 ## 📁 What you get
 
@@ -106,8 +108,7 @@ Folder, file and speaker names are Spanish: *Reuniones* = meetings, *transcripci
 ## 📋 Requirements
 
 - macOS 15 or later
-- Xcode 16 or later (Swift 6) to build
-- A [Groq API key](https://console.groq.com/keys): `whisper-large-v3` costs around $0.11 per audio hour at the time of writing, and a meeting has two tracks, of which only the speech is uploaded. The free plan caps audio per hour (7200 s at the time of writing), so when `whisper-large-v3` runs out Minutes switches to `whisper-large-v3-turbo`, which has its own quota, and only waits when both are used up; the pill shows the chunks done and until when it waits. The paid plan lifts the cap
+- Xcode with Swift 6.2 or later to build
 
 ## 🛠️ Install
 
@@ -121,12 +122,12 @@ Minutes lives in the menu bar (waveform icon). On Macs with many menu bar icons 
 
 ## 🔒 Privacy and responsible use
 
-- Recordings and transcripts stay on your Mac. Only the audio chunks are sent to Groq to be transcribed.
+- In local mode, Minutes never uploads audio or falls back to Groq on failure. Selecting Groq or saving a key does not upload pending or failed local meetings.
 - Recording laws differ: in some places **every participant must consent**. Minutes does not announce itself in the call, so tell people you are recording.
 
 ## 🚧 Limitations
 
-- macOS only. Transcription needs Groq; there is no on-device model yet.
+- macOS only. Minutes keeps the model in `~/Library/Application Support/Minutes/Models/`.
 - Speakers are "you" and "the others"; individual names are not identified.
 - Output names are Spanish.
 

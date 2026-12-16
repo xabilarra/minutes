@@ -32,18 +32,22 @@ struct StatusView: View {
                     Text(videoSourceDescription)
                         .font(.callout)
                         .foregroundStyle(.secondary)
-                    Picker("Idioma de la transcripción", selection: $transcriptionLanguage) {
-                        Text("Detectar automáticamente").tag(TranscriptionLanguage.automatic)
-                        ForEach(TranscriptionLanguage.options, id: \.code) { option in
-                            Text(verbatim: option.name).tag(option.code)
+                    ProviderPicker(coordinator: coordinator)
+                        .fixedSize()
+                    if coordinator.transcriptionProvider == .groq {
+                        Picker("Idioma de la transcripción", selection: $transcriptionLanguage) {
+                            Text("Detectar automáticamente").tag(TranscriptionLanguage.automatic)
+                            ForEach(TranscriptionLanguage.options, id: \.code) { option in
+                                Text(verbatim: option.name).tag(option.code)
+                            }
                         }
+                        .fixedSize()
                     }
-                    .fixedSize()
                     VStack(alignment: .leading, spacing: 4) {
                         // Outside a Form macOS hides a TextField's own label, so it is shown like the pickers'.
                         HStack {
                             Text("Vocabulario")
-                            TextField("Vocabulario", text: $transcriptionVocabulary, prompt: Text("p. ej. Groq, Whisper, Ane Etxeberria"))
+                            TextField("Vocabulario", text: $transcriptionVocabulary, prompt: Text("p. ej. Minutes, Ane Etxeberria"))
                                 .labelsHidden()
                         }
                         Text("Nombres y términos bien escritos, separados por comas. Minutes corrige en la transcripción las palabras que suenan igual.")
@@ -86,14 +90,16 @@ struct StatusView: View {
                     ) {
                         Button("Solicitar acceso") { Task { await coordinator.requestSystemAudioAccess() } }
                     }
-                    SetupRow(
-                        title: "Clave de API de Groq", state: coordinator.hasGroqKey,
-                        detail: coordinator.hasGroqKey ? "Guardada en tu Llavero." : "Necesaria para transcribir las grabaciones."
-                    ) {
-                        EmptyView()
-                    }
-                    if !coordinator.hasGroqKey {
-                        GroqKeyForm(coordinator: coordinator) {}
+                    if coordinator.transcriptionProvider == .groq {
+                        SetupRow(
+                            title: "Clave de API de Groq", state: coordinator.hasGroqKey,
+                            detail: coordinator.hasGroqKey ? "Guardada en tu Llavero." : "Necesaria para transcribir las grabaciones."
+                        ) {
+                            EmptyView()
+                        }
+                        if !coordinator.hasGroqKey {
+                            GroqKeyForm(coordinator: coordinator) {}
+                        }
                     }
                 }
                 .padding(6)
