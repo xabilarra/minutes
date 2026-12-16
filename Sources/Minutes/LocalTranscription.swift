@@ -90,13 +90,19 @@ actor LocalTranscription {
         for (index, token) in tokens.enumerated() {
             let text = token.text.replacingOccurrences(of: "▁", with: " ")
             guard !text.isEmpty, text != "<blank>", text != "<pad>" else { continue }
+            // Snap to the same cumulative joint as SpeechChunk.trackTime, even after skipped pieces.
+            var start = token.start
+            let previousBoundary = boundary
+            while start >= boundary || abs(start - boundary) <= 1e-9 {
+                if abs(start - boundary) <= 1e-9 { start = boundary }
+                boundary += pieces.next()?.duration ?? .infinity
+            }
             // Never join across removed silence. Bound long runs at word boundaries, not subwords.
-            if let phrase = current, token.start >= boundary || token.start - phrase.end >= 1
+            if let phrase = current, start >= previousBoundary || start - phrase.end >= 1
                 || (token.start - phrase.start >= 10 && text.first?.isWhitespace == true) {
                 result.append(phrase)
                 current = nil
             }
-            while token.start >= boundary { boundary += pieces.next()?.duration ?? .infinity }
             // With no duration, FluidAudio can extend a token to the next emission across
             // seconds of silence. In that case keep a single Parakeet frame instead.
             let spansPause = token.end - token.start >= 1.5 && index + 1 < tokens.count
@@ -105,7 +111,7 @@ actor LocalTranscription {
             if current == nil {
                 let first = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !first.isEmpty else { continue }
-                current = RawSegment(start: token.start, end: end, text: first)
+                current = RawSegment(start: start, end: end, text: first)
             } else {
                 current?.text += text
                 current?.end = end

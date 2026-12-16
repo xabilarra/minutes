@@ -46,6 +46,22 @@ import Testing
         #expect(mapped.map(\.start) == [2.4, 30, 34.6])
     }
 
+    @Test(arguments: [false, true]) func fractionalJointRestoresTrackTime(skipEarlier: Bool) async throws {
+        let chunk = SpeechChunk(index: 0, pieces: [
+            .init(start: 0, duration: 0.8), .init(start: 20, duration: 1.6), .init(start: 40, duration: 1)])
+        let client = LocalTranscription(modelRoot: root, load: { _ in
+            { _ in
+                let last = LocalTranscription.Token(text: " después", start: 2.4, end: 2.9)
+                return skipEarlier ? [last] : [.init(text: "antes", start: 1.8, end: 2.3), last]
+            }
+        })
+        let raw = try await client.transcribe(fileURL: root.appending(path: "packed.wav"), chunk: chunk)
+        let mapped = TranscriptAssembler.segments(from: raw, chunk: chunk, speaker: .me)
+        #expect(mapped.map(\.text) == (skipEarlier ? ["después"] : ["antes", "después"]))
+        #expect(mapped.map(\.start) == (skipEarlier ? [40] : [21, 40]))
+        #expect(mapped.map(\.end) == (skipEarlier ? [40.5] : [21.5, 40.5]))
+    }
+
     @Test func nextTokenFallbackDurationDoesNotSwallowSilence() async throws {
         let client = LocalTranscription(modelRoot: root, load: { _ in
             { _ in [.init(text: " Hola", start: 0, end: 5), .init(text: " otra", start: 5, end: 6)] }
